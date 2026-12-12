@@ -37,6 +37,30 @@ from .address_space import Region
 from .reset import Reset
 
 
+def _get_wrap_bounds(address, span):
+    lower = address // span * span
+    return lower, lower + span
+
+
+def _validate_transfer_bounds(address, length, burst, size, max_burst_len, address_width):
+    if burst == AxiBurstType.WRAP:
+        beat_bytes = 1 << size
+        if address % beat_bytes:
+            raise ValueError("WRAP burst address must be aligned to its beat size")
+        beats = (length + beat_bytes - 1) // beat_bytes
+        if beats not in (2, 4, 8, 16):
+            raise ValueError("WRAP bursts require 2, 4, 8, or 16 beats")
+        if beats > max_burst_len:
+            raise ValueError("WRAP burst exceeds max_burst_len and cannot be split")
+        lower, upper = _get_wrap_bounds(address, beats * beat_bytes)
+        if lower // 4096 != (upper - 1) // 4096:
+            raise ValueError("WRAP burst window crosses a 4 KiB boundary")
+        if upper > 1 << address_width:
+            raise ValueError("WRAP burst window overruns end of address space")
+    elif burst != AxiBurstType.FIXED and address + length > 1 << address_width:
+        raise ValueError("Requested transfer overruns end of address space")
+
+
 # AXI master write helper objects
 class AxiWriteCmd(NamedTuple):
     address: int
@@ -91,6 +115,7 @@ class AxiReadRespCmd(NamedTuple):
     address: int
     length: int
     size: int
+    burst: AxiBurstType
     cycles: int
     prot: AxiProt
     burst_list: List[int]
@@ -294,9 +319,6 @@ class AxiMasterWrite(Region, Reset):
         if isinstance(data, int):
             raise ValueError("Expected bytes or bytearray for data")
 
-        if burst != AxiBurstType.FIXED and address+len(data) > 2**self.address_width:
-            raise ValueError("Requested transfer overruns end of address space")
-
         if awid is None or awid < 0:
             awid = None
         elif awid > self.id_count:
@@ -308,6 +330,8 @@ class AxiMasterWrite(Region, Reset):
             size = self.max_burst_size
         elif size > self.max_burst_size:
             raise ValueError("Requested burst size exceeds maximum burst size allowed for bus width")
+
+        _validate_transfer_bounds(address, len(data), burst, size, self.max_burst_len, self.address_width)
 
         lock = AxiLockType(lock)
         prot = AxiProt(prot)
@@ -363,9 +387,6 @@ class AxiMasterWrite(Region, Reset):
         if isinstance(data, int):
             raise ValueError("Expected bytes or bytearray for data")
 
-        if burst != AxiBurstType.FIXED and address+len(data) > 2**self.address_width:
-            raise ValueError("Requested transfer overruns end of address space")
-
         if awid is None or awid < 0:
             awid = None
         elif awid > self.id_count:
@@ -377,6 +398,8 @@ class AxiMasterWrite(Region, Reset):
             size = self.max_burst_size
         elif size > self.max_burst_size:
             raise ValueError("Requested burst size exceeds maximum burst size allowed for bus width")
+
+        _validate_transfer_bounds(address, len(data), burst, size, self.max_burst_len, self.address_width)
 
         lock = AxiLockType(lock)
         prot = AxiProt(prot)
@@ -485,6 +508,10 @@ class AxiMasterWrite(Region, Reset):
 
             cycles = (len(cmd.data) + (cmd.address % num_bytes) + num_bytes-1) // num_bytes
 
+            wrapping = cmd.burst == AxiBurstType.WRAP
+            if wrapping:
+                wrap_lower, wrap_upper = _get_wrap_bounds(cmd.address, cycles * num_bytes)
+
             cur_addr = cmd.address
             offset = 0
             cycle_offset = aligned_addr-word_addr
@@ -513,7 +540,7 @@ class AxiMasterWrite(Region, Reset):
                 if k == 0:
                     start = start_offset
                 if k == cycles-1:
-                    stop = end_offset
+                    stop = start + len(cmd.data) - offset if wrapping else end_offset
 
                 strb = (self.strb_mask << start) & self.strb_mask & (self.strb_mask >> (self.byte_lanes - stop))
 
@@ -526,10 +553,12 @@ class AxiMasterWrite(Region, Reset):
                     transfer_count += 1
                     n = 0
 
-                    # split on burst length
-                    burst_length = min(cycles-k, min(max(self.max_burst_len, 1), 256))
-                    # split on 4k address boundary
-                    burst_length = (min(burst_length*num_bytes, 0x1000-(cur_addr & 0xfff))+num_bytes-1)//num_bytes
+                    if cmd.burst == AxiBurstType.WRAP:
+                        burst_length = cycles
+                    else:
+                        # split on burst length and 4k address boundaries
+                        burst_length = min(cycles-k, min(max(self.max_burst_len, 1), 256))
+                        burst_length = (min(burst_length*num_bytes, 0x1000-(cur_addr & 0xfff))+num_bytes-1)//num_bytes
 
                     burst_list.append(burst_length)
 
@@ -572,13 +601,19 @@ class AxiMasterWrite(Region, Reset):
 
                 await self.w_channel.send(w)
 
-                if cmd.burst == AxiBurstType.FIXED:
-                    cur_addr = cmd.address
-                elif k == 0:
-                    cur_addr = aligned_addr + num_bytes
-                else:
+                if wrapping:
                     cur_addr += num_bytes
-                cycle_offset = (cycle_offset + num_bytes) % self.byte_lanes
+                    if cur_addr == wrap_upper:
+                        cur_addr = wrap_lower
+                    cycle_offset = cur_addr % self.byte_lanes
+                else:
+                    if cmd.burst == AxiBurstType.FIXED:
+                        cur_addr = cmd.address
+                    elif k == 0:
+                        cur_addr = aligned_addr + num_bytes
+                    else:
+                        cur_addr += num_bytes
+                    cycle_offset = (cycle_offset + num_bytes) % self.byte_lanes
 
             resp_cmd = AxiWriteRespCmd(cmd.address, len(cmd.data), cmd.size, cycles, cmd.prot, burst_list, cmd.event)
             self.tag_context_manager.start_cmd(awid, resp_cmd)
@@ -729,9 +764,6 @@ class AxiMasterRead(Region, Reset):
         if length < 0:
             raise ValueError("Read length must be positive")
 
-        if burst != AxiBurstType.FIXED and address+length > 2**self.address_width:
-            raise ValueError("Requested transfer overruns end of address space")
-
         if arid is None or arid < 0:
             arid = None
         elif arid > self.id_count:
@@ -743,6 +775,8 @@ class AxiMasterRead(Region, Reset):
             size = self.max_burst_size
         elif size > self.max_burst_size:
             raise ValueError("Requested burst size exceeds maximum burst size allowed for bus width")
+
+        _validate_transfer_bounds(address, length, burst, size, self.max_burst_len, self.address_width)
 
         lock = AxiLockType(lock)
         prot = AxiProt(prot)
@@ -786,9 +820,6 @@ class AxiMasterRead(Region, Reset):
         if length < 0:
             raise ValueError("Read length must be positive")
 
-        if burst != AxiBurstType.FIXED and address+length > 2**self.address_width:
-            raise ValueError("Requested transfer overruns end of address space")
-
         if arid is None or arid < 0:
             arid = None
         elif arid > self.id_count:
@@ -800,6 +831,8 @@ class AxiMasterRead(Region, Reset):
             size = self.max_burst_size
         elif size > self.max_burst_size:
             raise ValueError("Requested burst size exceeds maximum burst size allowed for bus width")
+
+        _validate_transfer_bounds(address, length, burst, size, self.max_burst_len, self.address_width)
 
         lock = AxiLockType(lock)
         prot = AxiProt(prot)
@@ -912,10 +945,12 @@ class AxiMasterRead(Region, Reset):
                 if n >= burst_length:
                     n = 0
 
-                    # split on burst length
-                    burst_length = min(cycles-k, min(max(self.max_burst_len, 1), 256))
-                    # split on 4k address boundary
-                    burst_length = (min(burst_length*num_bytes, 0x1000-(cur_addr & 0xfff))+num_bytes-1)//num_bytes
+                    if cmd.burst == AxiBurstType.WRAP:
+                        burst_length = cycles
+                    else:
+                        # split on burst length and 4k address boundaries
+                        burst_length = min(cycles-k, min(max(self.max_burst_len, 1), 256))
+                        burst_length = (min(burst_length*num_bytes, 0x1000-(cur_addr & 0xfff))+num_bytes-1)//num_bytes
 
                     burst_list.append(burst_length)
 
@@ -945,7 +980,7 @@ class AxiMasterRead(Region, Reset):
                 else:
                     cur_addr += num_bytes
 
-            resp_cmd = AxiReadRespCmd(cmd.address, cmd.length, cmd.size, cycles, cmd.prot, burst_list, cmd.event)
+            resp_cmd = AxiReadRespCmd(cmd.address, cmd.length, cmd.size, cmd.burst, cycles, cmd.prot, burst_list, cmd.event)
             self.tag_context_manager.start_cmd(arid, resp_cmd)
 
             self.current_read_command = None
@@ -977,6 +1012,10 @@ class AxiMasterRead(Region, Reset):
         user = []
 
         first = True
+        wrapping = cmd.burst == AxiBurstType.WRAP
+        if wrapping:
+            cur_addr = cmd.address
+            wrap_lower, wrap_upper = _get_wrap_bounds(cur_addr, cmd.cycles * num_bytes)
 
         for burst_length in cmd.burst_list:
             for k in range(burst_length):
@@ -1008,7 +1047,13 @@ class AxiMasterRead(Region, Reset):
                 for j in range(start, stop):
                     data.append((cycle_data >> j*8) & 0xff)
 
-                cycle_offset = (cycle_offset + num_bytes) % self.byte_lanes
+                if wrapping:
+                    cur_addr += num_bytes
+                    if cur_addr == wrap_upper:
+                        cur_addr = wrap_lower
+                    cycle_offset = cur_addr % self.byte_lanes
+                else:
+                    cycle_offset = (cycle_offset + num_bytes) % self.byte_lanes
 
                 first = False
 

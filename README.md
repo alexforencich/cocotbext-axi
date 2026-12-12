@@ -53,6 +53,8 @@ First, operations can be carried out with async blocking `read()`, `write()`, an
 
 Additional parameters can be specified to control sideband signals and burst settings.  The transfer will be split into one or more bursts according to the AXI specification.  All bursts generated from the same call to `read()` or `write()` will use the same ID, which will be automatically generated if not specified.  `read()` and `write()` return `namedtuple` objects containing _address_, _data_ or _length_, and _resp_.  This is the preferred style, and this is the only style supported by the word-access wrappers.
 
+For `AxiBurstType.WRAP`, the address must be aligned to the selected beat size. The operation must fit one burst of 2, 4, 8, or 16 beats and respect `max_burst_len`; it is not split. Data is supplied or returned in transfer order, starting from the requested address and wrapping within the aligned burst window. A partial final beat may be requested in bytes.
+
 Alternatively, operations can be initiated with non-blocking `init_read()` and `init_write()`.  These functions return `Event` objects which are triggered when the operation completes, and the result can be retrieved from `Event.data`.  For example:
 
     write_op = axi_master.init_write(0x0000, b'test')

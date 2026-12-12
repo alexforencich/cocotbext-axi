@@ -34,7 +34,8 @@ from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge, Timer
 from cocotb_tools.runner import get_runner
 
-from cocotbext.axi import AxiBus, AxiMaster, AxiRam
+from cocotbext.axi import AxiBus, AxiBurstType, AxiMaster, AxiRam
+from cocotbext.axi.axi_channels import AxiARMonitor, AxiAWMonitor
 
 
 class TB:
@@ -316,6 +317,80 @@ async def run_stress_test(dut, idle_inserter=None, backpressure_inserter=None):
 
     await RisingEdge(dut.clk)
     await RisingEdge(dut.clk)
+
+
+@cocotb.test()
+@cocotb.parametrize(("direction", ["write", "read"]))
+async def run_test_wrapping_bursts(dut, direction):
+    tb = TB(dut)
+    await tb.cycle_reset()
+    tb.set_backpressure_generator(cycle_pause)
+    bus = tb.axi_master.write_if.bus
+    aw = AxiAWMonitor(bus.aw, dut.clk, dut.rst)
+    ar = AxiARMonitor(tb.axi_master.read_if.bus.ar, dut.clk, dut.rst)
+    max_size = tb.axi_master.write_if.max_burst_size
+
+    for size, beats, trim, boundary in [
+        (max_size, 2, 0, 0x1000), (0, 2, 0, 0x1010),
+        (max_size, 4, (1 << max_size) - 1, 0x1080),
+        (0, 8, 0, 0x10c0), (0, 16, 0, 0x1100),
+    ]:
+        beat_bytes = 1 << size
+        address = boundary - beat_bytes
+        lower = boundary - beats * beat_bytes
+        length = beats * beat_bytes - trim
+        if direction == "write":
+            payload = bytes(range(1, length + 1))
+            tb.axi_ram.write(lower - 1, b'\xaa' * (beats * beat_bytes + 2))
+            write = tb.axi_master.init_write(address, payload, burst=AxiBurstType.WRAP, size=size)
+            txn = await aw.recv()
+            assert (int(txn.awaddr), int(txn.awlen), int(txn.awburst)) == (address, beats - 1, 2)
+            await write.wait()
+            assert aw.empty()
+
+            tail = payload[:beat_bytes]
+            head = payload[beat_bytes:]
+            assert tb.axi_ram.read(lower - 1, beats * beat_bytes + 2) == (
+                b'\xaa' + head + b'\xaa' * trim + tail + b'\xaa'
+            )
+        else:
+            # Use an independently initialized RAM to validate read lane order,
+            # not just a round trip through two potentially matching bugs.
+            memory = bytes(range(100, 100 + beats * beat_bytes))
+            tb.axi_ram.write(lower, memory)
+            read = tb.axi_master.init_read(address, length, burst=AxiBurstType.WRAP, size=size)
+            txn = await ar.recv()
+            assert (int(txn.araddr), int(txn.arlen), int(txn.arburst)) == (address, beats - 1, 2)
+            await read.wait()
+            assert ar.empty()
+            assert read.data.data == (memory[-beat_bytes:] + memory[:-beat_bytes])[:length]
+
+
+@cocotb.test()
+async def run_test_invalid_wrap(dut):
+    tb = TB(dut)
+    await tb.cycle_reset()
+    master = tb.axi_master
+
+    for cycles in (0, 1, 3, 32):
+        with pytest.raises(ValueError, match="2, 4, 8, or 16 beats"):
+            master.init_write(0, bytes(cycles), burst=AxiBurstType.WRAP, size=0)
+        with pytest.raises(ValueError, match="2, 4, 8, or 16 beats"):
+            await master.read(0, cycles, burst=AxiBurstType.WRAP, size=0)
+
+    if master.write_if.max_burst_size > 0:
+        with pytest.raises(ValueError, match="aligned"):
+            await master.write(1, bytes(4), burst=AxiBurstType.WRAP, size=1)
+        with pytest.raises(ValueError, match="aligned"):
+            master.init_read(1, 4, burst=AxiBurstType.WRAP, size=1)
+
+    master.write_if.max_burst_len = 2
+    master.read_if.max_burst_len = 2
+    with pytest.raises(ValueError, match="max_burst_len"):
+        await master.write(0, bytes(4), burst=AxiBurstType.WRAP, size=0)
+    with pytest.raises(ValueError, match="max_burst_len"):
+        master.init_read(0, 4, burst=AxiBurstType.WRAP, size=0)
+    assert master.idle()
 
 
 # cocotb-test
