@@ -38,7 +38,7 @@ from cocotbext.axi import AxiBus, AxiMaster, AxiRam
 
 
 class TB:
-    def __init__(self, dut):
+    def __init__(self, dut, read_interleave=1):
         self.dut = dut
 
         self.log = logging.getLogger("cocotb.tb")
@@ -47,7 +47,7 @@ class TB:
         cocotb.start_soon(Clock(dut.clk, 2, units="ns").start())
 
         self.axi_master = AxiMaster(AxiBus.from_prefix(dut, "axi"), dut.clk, dut.rst)
-        self.axi_ram = AxiRam(AxiBus.from_prefix(dut, "axi"), dut.clk, dut.rst, size=2**16)
+        self.axi_ram = AxiRam(AxiBus.from_prefix(dut, "axi"), dut.clk, dut.rst, size=2**16, read_interleave=read_interleave)
 
         self.axi_ram.write_if.log.setLevel(logging.DEBUG)
         self.axi_ram.read_if.log.setLevel(logging.DEBUG)
@@ -313,6 +313,194 @@ async def run_stress_test(dut, idle_inserter=None, backpressure_inserter=None):
 
     while workers:
         await workers.pop(0).join()
+
+    await RisingEdge(dut.clk)
+    await RisingEdge(dut.clk)
+
+
+@cocotb.test()
+async def run_test_read_interleave(dut):
+
+    tb = TB(dut, read_interleave=4)
+
+    await tb.cycle_reset()
+
+    # preload four windows with distinct patterns
+    read_len = 64
+    patterns = []
+
+    for k in range(4):
+        ram_addr = 0x100 + k*0x100
+        fill = bytes([0xa0 + k]) * read_len
+        tb.axi_ram.write(ram_addr, fill)
+        patterns.append(fill)
+
+    # monitor accepted R beats to confirm interleaving actually occurred
+    r_seq = []
+
+    async def r_monitor():
+        while True:
+            await RisingEdge(dut.clk)
+            if dut.axi_rvalid.value == 1 and dut.axi_rready.value == 1:
+                r_seq.append(int(dut.axi_rid.value))
+
+    cocotb.start_soon(r_monitor())
+
+    # four concurrent reads with distinct IDs; the RAM model interleaves their
+    # beats on the wire and the master must reassemble each transaction
+    tasks = []
+
+    for k in range(4):
+        coros = tb.axi_master.read(0x100 + k*0x100, read_len, arid=k)
+        tasks.append((k, cocotb.start_soon(coros)))
+
+    results = {}
+
+    for k, task in tasks:
+        await task.join()
+        results[k] = task.result()
+
+    for k, resp in results.items():
+        assert bytes(resp.data) == patterns[k], f"transaction {k} data mismatch under read interleaving"
+
+    tb.log.info("R beat rid sequence: %s", r_seq)
+
+    # interleaving occurred iff some rid appears in more than one contiguous run
+    runs = {}
+    prev = None
+    for rid in r_seq:
+        if rid != prev:
+            runs[rid] = runs.get(rid, 0) + 1
+        prev = rid
+
+    assert any(v > 1 for v in runs.values()), "no rid alternation observed - interleaving not exercised"
+
+    await RisingEdge(dut.clk)
+    await RisingEdge(dut.clk)
+
+
+@cocotb.test()
+async def run_test_read_interleave_same_id(dut):
+
+    # small queue count so the hold-on-accept path is exercised as well
+    tb = TB(dut, read_interleave=2)
+
+    await tb.cycle_reset()
+
+    # monitor accepted R beats for interleaving checks
+    r_seq = []
+
+    async def r_monitor():
+        while True:
+            await RisingEdge(dut.clk)
+            if dut.axi_rvalid.value == 1 and dut.axi_rready.value == 1:
+                r_seq.append(int(dut.axi_rid.value))
+
+    cocotb.start_soon(r_monitor())
+
+    read_len = 64
+    patterns = []
+
+    for k in range(4):
+        ram_addr = 0x100 + k*0x100
+        fill = bytes([0xb0 + k]) * read_len
+        tb.axi_ram.write(ram_addr, fill)
+        patterns.append(fill)
+
+    for k in range(5):
+        ram_addr = 0x400 + k*0x100
+        fill = bytes([0xc0 + k]) * read_len
+        tb.axi_ram.write(ram_addr, fill)
+        patterns.append(fill)
+
+    for k in range(3):
+        ram_addr = 0x900 + k*0x100
+        fill = bytes([0xd0 + k]) * read_len
+        tb.axi_ram.write(ram_addr, fill)
+        patterns.append(fill)
+
+    # phase 1: several concurrent reads sharing one RID; all must be accepted
+    # (appended to that RID's queue) and returned in order with correct data
+    tasks = []
+
+    for k in range(3):
+        coros = tb.axi_master.read(0x100 + k*0x100, read_len, arid=7)
+        tasks.append((k, cocotb.start_soon(coros)))
+
+    results = {}
+
+    for k, task in tasks:
+        await task.join()
+        results[k] = task.result()
+
+    for k, resp in results.items():
+        assert bytes(resp.data) == patterns[k], f"same-id transaction {k} data mismatch"
+
+    # phase 2: more distinct RIDs than queues; acceptance must hold off until
+    # queues drain, then resume with all data intact
+    tasks = []
+
+    for k in range(5):
+        coros = tb.axi_master.read(0x400 + k*0x100, read_len, arid=0x10+k)
+        tasks.append((k+4, cocotb.start_soon(coros)))
+
+    results = {}
+
+    for k, task in tasks:
+        await task.join()
+        results[k] = task.result()
+
+    for k, resp in results.items():
+        assert bytes(resp.data) == patterns[k], f"transaction {k} data mismatch under queue hold-off"
+
+    # phase 3: change the interleave depth dynamically mid-operation; shrink
+    # to a single queue and verify transactions still complete correctly
+    tb.axi_ram.read_if.read_interleave = 1
+
+    tasks = []
+
+    for k in range(2):
+        coros = tb.axi_master.read(0x400 + k*0x100, read_len, arid=0x20+k)
+        tasks.append((k+4, cocotb.start_soon(coros)))
+
+    results = {}
+
+    for k, task in tasks:
+        await task.join()
+        results[k] = task.result()
+
+    for k, resp in results.items():
+        assert bytes(resp.data) == patterns[k], f"transaction {k} data mismatch after shrinking interleave depth"
+
+    # grow back to multiple queues; concurrent distinct-id reads must
+    # interleave again with correct data
+    tb.axi_ram.read_if.read_interleave = 4
+
+    r_seq.clear()
+
+    tasks = []
+
+    for k in range(3):
+        coros = tb.axi_master.read(0x900 + k*0x100, read_len, arid=0x30+k)
+        tasks.append((k+9, cocotb.start_soon(coros)))
+
+    results = {}
+
+    for k, task in tasks:
+        await task.join()
+        results[k] = task.result()
+
+    for k, resp in results.items():
+        assert bytes(resp.data) == patterns[k], f"transaction {k} data mismatch after growing interleave depth"
+
+    runs = {}
+    prev = None
+    for rid in r_seq:
+        if rid != prev:
+            runs[rid] = runs.get(rid, 0) + 1
+        prev = rid
+
+    assert any(v > 1 for v in runs.values()), "interleaving did not resume after growing interleave depth"
 
     await RisingEdge(dut.clk)
     await RisingEdge(dut.clk)

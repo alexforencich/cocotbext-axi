@@ -25,6 +25,7 @@ THE SOFTWARE.
 import logging
 
 import cocotb
+from cocotb.triggers import RisingEdge
 
 from .version import __version__
 from .constants import AxiBurstType, AxiProt, AxiResp
@@ -196,19 +197,19 @@ class AxiSlaveWrite(Reset):
                 if burst != AxiBurstType.FIXED:
                     cur_addr += num_bytes
 
-                    if burst == AxiBurstType.WRAP:
-                        if cur_addr == upper_wrap_boundary:
-                            cur_addr = lower_wrap_boundary
+                    if burst == AxiBurstType.WRAP and cur_addr == upper_wrap_boundary:
+                        cur_addr = lower_wrap_boundary
 
             await self.b_channel.send(b)
 
 
 class AxiSlaveRead(Reset):
-    def __init__(self, bus, clock, reset=None, target=None, reset_active_level=True, **kwargs):
+    def __init__(self, bus, clock, reset=None, target=None, reset_active_level=True, read_interleave=1, **kwargs):
         self.bus = bus
         self.clock = clock
         self.reset = reset
         self.target = target
+        self.read_interleave = read_interleave
         if bus.ar._name:
             self.log = logging.getLogger(f"cocotb.{bus.ar._entity._name}.{bus.ar._name}")
         else:
@@ -252,28 +253,40 @@ class AxiSlaveRead(Reset):
 
         assert len(self.r_channel.bus.rid) == len(self.ar_channel.bus.arid)
 
-        self._process_read_cr = None
+        self._process_read_crs = []
+        self._read_queues = {}
 
         self._init_reset(reset, reset_active_level)
 
     async def _read(self, address, length):
         return await self.target.read(address, length)
 
+    def _start_read_processing(self):
+        if not self._process_read_crs:
+            self._read_queues = {}
+            self._process_read_crs = [
+                cocotb.start_soon(self._accept_read()),
+                cocotb.start_soon(self._emit_read()),
+            ]
+
     def _handle_reset(self, state):
         if state:
             self.log.info("Reset asserted")
-            if self._process_read_cr is not None:
-                self._process_read_cr.kill()
-                self._process_read_cr = None
+            for cr in self._process_read_crs:
+                cr.kill()
+            self._process_read_crs = []
+            self._read_queues = {}
 
             self.ar_channel.clear()
             self.r_channel.clear()
         else:
             self.log.info("Reset de-asserted")
-            if self._process_read_cr is None:
-                self._process_read_cr = cocotb.start_soon(self._process_read())
+            self._start_read_processing()
 
-    async def _process_read(self):
+    async def _accept_read(self):
+        # accept AR channel transactions and split them into individual beats;
+        # responses are emitted by _emit_read with beats interleaved between
+        # queues on the wire (AXI-legal for distinct IDs)
         while True:
             ar = await self.ar_channel.recv()
 
@@ -295,6 +308,9 @@ class AxiSlaveRead(Reset):
 
             transfer_size = num_bytes*length
 
+            lower_wrap_boundary = 0
+            upper_wrap_boundary = 0
+
             if burst == AxiBurstType.WRAP:
                 lower_wrap_boundary = (addr // transfer_size) * transfer_size
                 upper_wrap_boundary = lower_wrap_boundary + transfer_size
@@ -303,14 +319,55 @@ class AxiSlaveRead(Reset):
                 # check 4k boundary crossing
                 assert 0x1000-(aligned_addr & 0xfff) >= transfer_size
 
+            # split into individual beats, resolving each beat's word address
+            # and last-beat flag up front
+            beats = []
+
             cur_addr = aligned_addr
 
             for n in range(length):
                 cur_word_addr = (cur_addr // self.byte_lanes) * self.byte_lanes
+                beats.append((cur_word_addr, n == length-1))
+
+                if burst != AxiBurstType.FIXED:
+                    cur_addr += num_bytes
+
+                    if burst == AxiBurstType.WRAP and cur_addr == upper_wrap_boundary:
+                        cur_addr = lower_wrap_boundary
+
+            while True:
+                beats_queue = self._read_queues.get(arid)
+
+                if beats_queue is not None:
+                    # RID in flight; append to queue
+                    beats_queue.extend(beats)
+                    break
+
+                if len(self._read_queues) < max(self.read_interleave, 1):
+                    # RID not in flight; allocate new queue
+                    self._read_queues[arid] = beats
+                    break
+
+                # no queue for this RID and no room for another distinct RID;
+                # hold on accepting new operations until space is freed
+                await RisingEdge(self.clock)
+
+    async def _emit_read(self):
+        # emit read data; loop over the queues, emitting one beat per queue
+        # per pass so their read data interleaves on the wire; snapshot the
+        # items since drained entries are removed from the dict
+        while True:
+            sent = False
+
+            for rid, beats in list(self._read_queues.items()):
+                if not beats:
+                    continue
+
+                cur_word_addr, last = beats.pop(0)
 
                 r = self.r_channel._transaction_obj()
-                r.rid = arid
-                r.rlast = n == length-1
+                r.rid = rid
+                r.rlast = last
                 r.rresp = AxiResp.OKAY
 
                 try:
@@ -325,23 +382,25 @@ class AxiSlaveRead(Reset):
                 await self.r_channel.send(r)
 
                 if self.log.isEnabledFor(logging.DEBUG):
-                    self.log.debug("Read word awid: 0x%x addr: 0x%08x data: %s",
-                            arid, cur_addr, ' '.join((f'{c:02x}' for c in data)))
+                    self.log.debug("Read word arid: 0x%x addr: 0x%08x data: %s",
+                            rid, cur_word_addr, ' '.join((f'{c:02x}' for c in data)))
 
-                if burst != AxiBurstType.FIXED:
-                    cur_addr += num_bytes
+                if not beats:
+                    # queue empty; remove the entry so the RID can be re-used
+                    del self._read_queues[rid]
 
-                    if burst == AxiBurstType.WRAP:
-                        if cur_addr == upper_wrap_boundary:
-                            cur_addr = lower_wrap_boundary
+                sent = True
+
+            if not sent:
+                await RisingEdge(self.clock)
 
 
 class AxiSlave:
-    def __init__(self, bus, clock, reset=None, target=None, reset_active_level=True, **kwargs):
+    def __init__(self, bus, clock, reset=None, target=None, reset_active_level=True, read_interleave=1, **kwargs):
         self.write_if = None
         self.read_if = None
 
         super().__init__(**kwargs)
 
         self.write_if = AxiSlaveWrite(bus.write, clock, reset, target, reset_active_level)
-        self.read_if = AxiSlaveRead(bus.read, clock, reset, target, reset_active_level)
+        self.read_if = AxiSlaveRead(bus.read, clock, reset, target, reset_active_level, read_interleave=read_interleave)

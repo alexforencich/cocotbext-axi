@@ -35,19 +35,19 @@ class AxiRamWrite(AxiSlaveWrite, Memory):
 
 
 class AxiRamRead(AxiSlaveRead, Memory):
-    def __init__(self, bus, clock, reset=None, reset_active_level=True, size=2**64, mem=None, **kwargs):
-        super().__init__(bus, clock, reset, reset_active_level=reset_active_level, size=size, mem=mem, **kwargs)
+    def __init__(self, bus, clock, reset=None, reset_active_level=True, size=2**64, mem=None, read_interleave=1, **kwargs):
+        super().__init__(bus, clock, reset, reset_active_level=reset_active_level, size=size, mem=mem, read_interleave=read_interleave, **kwargs)
 
     async def _read(self, address, length):
         return self.read(address % self.size, length)
 
 
 class AxiRam(Memory):
-    def __init__(self, bus, clock, reset=None, reset_active_level=True, size=2**64, mem=None, **kwargs):
+    def __init__(self, bus, clock, reset=None, reset_active_level=True, size=2**64, mem=None, read_interleave=1, **kwargs):
         self.write_if = None
         self.read_if = None
 
         super().__init__(size, mem, **kwargs)
 
-        self.write_if = AxiRamWrite(bus.write, clock, reset, reset_active_level, mem=self.mem)
-        self.read_if = AxiRamRead(bus.read, clock, reset, reset_active_level, mem=self.mem)
+        self.write_if = AxiRamWrite(bus.write, clock, reset, reset_active_level=reset_active_level, mem=self.mem)
+        self.read_if = AxiRamRead(bus.read, clock, reset, reset_active_level=reset_active_level, size=size, mem=self.mem, read_interleave=read_interleave)
