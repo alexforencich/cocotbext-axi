@@ -280,11 +280,20 @@ async def run_test_read_words(dut):
     await RisingEdge(dut.clk)
     await RisingEdge(dut.clk)
 
-
 @cocotb.test()
-async def run_stress_test(dut, idle_inserter=None, backpressure_inserter=None):
+@cocotb.parametrize(
+    ("idle_inserter", [None, cycle_pause]),
+    ("backpressure_inserter", [None, cycle_pause]),
+    ("size", [None]+list(range(max_burst_size))),
+)
+async def run_stress_test(dut, idle_inserter=None, backpressure_inserter=None, size=None):
 
     tb = TB(dut)
+
+    max_burst_size = tb.axi_master.write_if.max_burst_size
+
+    if size is None:
+        size = max_burst_size
 
     await tb.cycle_reset()
 
@@ -299,11 +308,11 @@ async def run_stress_test(dut, idle_inserter=None, backpressure_inserter=None):
 
             await Timer(random.randint(1, 100), 'ns')
 
-            await master.write(addr, test_data)
+            await master.write(addr, test_data, size=size)
 
             await Timer(random.randint(1, 100), 'ns')
 
-            data = await master.read(addr, length)
+            data = await master.read(addr, length, size=size)
             assert data.data == test_data
 
     workers = []
