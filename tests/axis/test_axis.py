@@ -31,7 +31,7 @@ import sys
 import pytest
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import RisingEdge
+from cocotb.triggers import RisingEdge, Timer
 from cocotb_tools.runner import get_runner
 
 from cocotbext.axi import AxiStreamFrame, AxiStreamBus, AxiStreamSource, AxiStreamSink, AxiStreamMonitor
@@ -82,6 +82,29 @@ def size_list():
 
 def incrementing_payload(length):
     return bytearray(itertools.islice(itertools.cycle(range(256)), length))
+
+
+@cocotb.test(timeout_time=200, timeout_unit="ns")
+@cocotb.parametrize(("active_level", [True, False]))
+async def run_test_initial_reset(dut, active_level):
+    # Assert reset before the endpoints exist, so there is no initial edge.
+    dut.rst.value = int(active_level)
+    await Timer(1, unit="ns")
+    cocotb.start_soon(Clock(dut.clk, 2, unit="ns").start())
+    bus = AxiStreamBus.from_prefix(dut, "axis")
+    source = AxiStreamSource(bus, dut.clk, dut.rst, reset_active_level=active_level)
+    sink = AxiStreamSink(bus, dut.clk, dut.rst, reset_active_level=active_level)
+
+    payload = b"reset"
+    await source.send(payload)
+    for _ in range(4):
+        await RisingEdge(dut.clk)
+        assert dut.axis_tvalid.value == 0
+        assert dut.axis_tready.value == 0
+
+    dut.rst.value = int(not active_level)
+    frame = await sink.recv()
+    assert frame.tdata == payload
 
 
 @cocotb.test()
