@@ -316,25 +316,37 @@ class AddressSpace(Region):
         return bytes(data)
 
     async def write(self, address, data, **kwargs):
-        start = 0
-        length = len(data)
-        regions = self.find_regions(address, length)
+        regions = self.find_regions(address, len(data))
         if not regions:
             raise Exception("Invalid address")
+
+        # map the entire access onto segments and verify complete coverage
+        # before committing anything, so an access spanning unmapped space
+        # cannot partially write
+        segs = []
+
+        start = 0
+        addr = address
+        length = len(data)
+
         for base, size, offset, region in regions:
-            if base > address:
+            if base > addr:
                 raise Exception("Invalid address")
-            seg_addr = address - base
+            seg_addr = addr - base
             seg_len = min(size-seg_addr, length)
             if offset is None:
-                seg_addr = address
+                seg_addr = addr
                 offset = 0
-            await region.write(seg_addr+offset, data[start:start+seg_len], **kwargs)
-            address += seg_len
+            segs.append((region, seg_addr+offset, data[start:start+seg_len]))
+            addr += seg_len
             start += seg_len
             length -= seg_len
+
         if length > 0:
             raise Exception("Invalid address")
+
+        for region, seg_addr, seg_data in segs:
+            await region.write(seg_addr, seg_data, **kwargs)
 
     def create_pool(self, base=None, size=None, pool_type=None, region_type=None):
         if base is None:
