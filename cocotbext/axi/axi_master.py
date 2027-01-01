@@ -421,12 +421,21 @@ class AxiMasterWrite(Region, Reset):
         await self.write_command_queue.put(cmd)
 
         await event.wait()
+
+        if event.data is None:
+            raise RuntimeError("Write operation aborted by reset")
+
         return event.data
 
     async def _write_wrapper(self, address, data, awid, burst, size,
             lock, cache, prot, qos, region, user, wuser, event):
-        event.set(await self.write(address, data, awid, burst, size,
-                lock, cache, prot, qos, region, user, wuser))
+        try:
+            event.set(await self.write(address, data, awid, burst, size,
+                    lock, cache, prot, qos, region, user, wuser))
+        except RuntimeError:
+            # aborted by reset; deliver None so waiters on the returned event
+            # are not left hanging
+            event.set(None)
 
     def _handle_reset(self, state):
         if state:
@@ -857,12 +866,21 @@ class AxiMasterRead(Region, Reset):
         await self.read_command_queue.put(cmd)
 
         await event.wait()
+
+        if event.data is None:
+            raise RuntimeError("Read operation aborted by reset")
+
         return event.data
 
     async def _read_wrapper(self, address, length, arid, burst, size,
             lock, cache, prot, qos, region, user, event):
-        event.set(await self.read(address, length, arid, burst, size,
-                lock, cache, prot, qos, region, user))
+        try:
+            event.set(await self.read(address, length, arid, burst, size,
+                    lock, cache, prot, qos, region, user))
+        except RuntimeError:
+            # aborted by reset; deliver None so waiters on the returned event
+            # are not left hanging
+            event.set(None)
 
     def _handle_reset(self, state):
         if state:
