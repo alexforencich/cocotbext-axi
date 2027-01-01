@@ -472,9 +472,9 @@ class AxiStreamSource(AxiStreamBase, AxiStreamPause):
         self.send_nowait(data)
 
     def full(self):
-        if self.queue_occupancy_limit_bytes > 0 and self.queue_occupancy_bytes > self.queue_occupancy_limit_bytes:
+        if self.queue_occupancy_limit_bytes > 0 and self.queue_occupancy_bytes >= self.queue_occupancy_limit_bytes:
             return True
-        elif self.queue_occupancy_limit_frames > 0 and self.queue_occupancy_frames > self.queue_occupancy_limit_frames:
+        elif self.queue_occupancy_limit_frames > 0 and self.queue_occupancy_frames >= self.queue_occupancy_limit_frames:
             return True
         else:
             return False
@@ -756,9 +756,9 @@ class AxiStreamSink(AxiStreamMonitor, AxiStreamPause):
         super().__init__(bus, clock, reset, reset_active_level, byte_size, byte_lanes, *args, **kwargs)
 
     def full(self):
-        if self.queue_occupancy_limit_bytes > 0 and self.queue_occupancy_bytes > self.queue_occupancy_limit_bytes:
+        if self.queue_occupancy_limit_bytes > 0 and self.queue_occupancy_bytes >= self.queue_occupancy_limit_bytes:
             return True
-        elif self.queue_occupancy_limit_frames > 0 and self.queue_occupancy_frames > self.queue_occupancy_limit_frames:
+        elif self.queue_occupancy_limit_frames > 0 and self.queue_occupancy_frames >= self.queue_occupancy_limit_frames:
             return True
         else:
             return False
