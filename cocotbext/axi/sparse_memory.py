@@ -42,10 +42,7 @@ class SparseMemory:
             block_offset = address & 0xfff
             block_addr = address - block_offset
             block_len = min(4096 - block_offset, length)
-            try:
-                block = self.segs[block_addr]
-            except KeyError:
-                block = b'\x00'*4096
+            block = self.segs.get(block_addr, b'\x00'*4096)
             data.extend(block[block_offset:block_offset+block_len])
             address += block_len
             length -= block_len
