@@ -146,8 +146,9 @@ It is also possible to extend these modules; operation can be customized by over
 * _bus_: `AxiBus`, `AxiLiteBus`, or `ApbBus` object containing interface signals
 * _clock_: clock signal
 * _reset_: reset signal (optional)
-* _reset_active_level_: reset active level (optional, default `True`)
 * _target_: target region (optional, default `None`)
+* _reset_active_level_: reset active level (optional, default `True`)
+* _read_interleave_: interleave depth for read operations (`AxiSlave` only, optional, default `1`)
 
 #### Attributes:
 
