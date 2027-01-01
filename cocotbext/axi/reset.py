@@ -33,7 +33,10 @@ class Reset:
         self._reset_state = True
 
         if reset_signal is not None:
-            cocotb.start_soon(self._run_reset(reset_signal, bool(active_level)))
+            active_level = bool(active_level)
+            # Reset may already be asserted before the first edge.
+            self._sample_reset(reset_signal, active_level)
+            cocotb.start_soon(self._run_reset(reset_signal, active_level))
 
         self._update_reset()
 
@@ -54,16 +57,15 @@ class Reset:
     def _handle_reset(self, state):
         pass
 
+    def _sample_reset(self, reset_signal, active_level):
+        try:
+            level = bool(int(reset_signal.value))
+        except ValueError:
+            return
+        self._ext_reset = level == active_level
+
     async def _run_reset(self, reset_signal, active_level):
         while True:
             await Edge(reset_signal)
-            try:
-                level = bool(int(reset_signal.value))
-            except ValueError:
-                continue
-            if level:
-                self._ext_reset = active_level
-                self._update_reset()
-            else:
-                self._ext_reset = not active_level
-                self._update_reset()
+            self._sample_reset(reset_signal, active_level)
+            self._update_reset()
