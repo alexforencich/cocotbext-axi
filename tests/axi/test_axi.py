@@ -595,6 +595,72 @@ async def run_test_wrap(dut, size=None):
     await RisingEdge(dut.clk)
 
 
+@cocotb.test()
+@cocotb.parametrize(
+    ("size", [None]+list(range(max_burst_size))),
+)
+async def run_test_fixed(dut, size=None):
+
+    tb = TB(dut)
+
+    byte_lanes = tb.axi_master.write_if.byte_lanes
+
+    if size is None:
+        size = max_burst_size
+
+    num_bytes = 2**size
+
+    await tb.cycle_reset()
+
+    base = 0x8000
+
+    for beats in (1, 2, 3, 4, 8, 16):
+        total = num_bytes*beats
+
+        # lane offsets within the word that are multiples of the transfer size;
+        # start addresses stay aligned to the transfer so the beat count is
+        # exact
+        for off in range(0, byte_lanes, num_bytes):
+            addr = base+off
+
+            tb.log.info("beats %d, offset %d", beats, off)
+
+            # canary around the working region to catch stray beat placement
+            pre_fill = bytes([0xc0 + i % 16 for i in range(96)])
+            tb.axi_ram.write(base-32, pre_fill)
+
+            # every beat carries distinct data; under a FIXED burst all beats
+            # land on the same address, so the final memory contents must be
+            # the last beat's data with everything else untouched (had the
+            # beats advanced like an INCR burst, earlier beats' data would show
+            # up in the canary region)
+            test_data = bytearray([(i*13 + 7) % 256 for i in range(total)])
+
+            await tb.axi_master.write(addr, test_data, burst=AxiBurstType.FIXED, size=size)
+
+            post = bytes(tb.axi_ram.read(base-32, 96))
+            rel = off + 32
+            assert post[:rel] == pre_fill[:rel], f"beat strayed low: addr 0x{base+off:x}"
+            assert post[rel:rel+num_bytes] == bytes(test_data[-num_bytes:]), \
+                f"fixed write mismatch at addr 0x{addr:x}, got {post[rel:rel+num_bytes].hex()} want {bytes(test_data[-num_bytes:]).hex()}"
+            assert post[rel+num_bytes:] == pre_fill[rel+num_bytes:], f"beat strayed high: addr 0x{base+off:x}"
+
+            # a FIXED read returns the same data on every beat; expectation
+            # derived from a direct memory read
+            expected = bytes(tb.axi_ram.read(addr, num_bytes))*beats
+
+            resp = await tb.axi_master.read(addr, total, burst=AxiBurstType.FIXED, size=size)
+
+            assert len(resp.data) == total, f"fixed read returned {len(resp.data)} bytes, want {total}"
+            assert bytes(resp.data) == expected, "fixed readback mismatch"
+
+            # reads must not modify memory
+            assert bytes(tb.axi_ram.read(base-32, 96)) == post
+
+    await RisingEdge(dut.clk)
+    await RisingEdge(dut.clk)
+
+
 # cocotb-test
 
 tests_dir = os.path.dirname(__file__)
