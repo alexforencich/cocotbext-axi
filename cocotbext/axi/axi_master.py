@@ -642,8 +642,9 @@ class AxiMasterWrite(Region, Reset):
             burst_resp = AxiResp(int(getattr(b, 'bresp', AxiResp.OKAY)))
             burst_user = int(getattr(b, 'buser', 0))
 
-            if burst_resp != AxiResp.OKAY:
-                resp = burst_resp
+            # retain the most severe response across the command's bursts so a
+            # later successful or lesser one cannot mask an earlier error
+            resp = AxiResp(max(int(resp), int(burst_resp)))
 
             if burst_user is not None:
                 user.append(burst_user)
@@ -1048,8 +1049,9 @@ class AxiMasterRead(Region, Reset):
                 cycle_resp = AxiResp(int(getattr(r, "rresp", AxiResp.OKAY)))
                 cycle_user = int(getattr(r, "ruser", 0))
 
-                if cycle_resp != AxiResp.OKAY:
-                    resp = cycle_resp
+                # retain the most severe response across the command's beats so
+                # a later successful or lesser one cannot mask an earlier error
+                resp = AxiResp(max(int(resp), int(cycle_resp)))
 
                 if cycle_user is not None:
                     user.append(cycle_user)
