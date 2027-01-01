@@ -36,9 +36,13 @@ class Memory:
         super().__init__(**kwargs)
 
     def read(self, address, length):
+        if address < 0 or address+length > self.size:
+            raise ValueError("operation out of range")
         return self.mem[address:address+length]
 
     def write(self, address, data):
+        if address < 0 or address+len(data) > self.size:
+            raise ValueError("operation out of range")
         self.mem[address:address+len(data)] = data
 
     def write_words(self, address, data, byteorder='little', ws=2):
