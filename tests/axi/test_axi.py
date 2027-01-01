@@ -34,7 +34,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge, Timer
 from cocotb_tools.runner import get_runner
 
-from cocotbext.axi import AxiBus, AxiMaster, AxiRam
+from cocotbext.axi import AxiBus, AxiBurstType, AxiMaster, AxiRam
 
 
 class TB:
@@ -510,6 +510,86 @@ async def run_test_read_interleave_same_id(dut):
         prev = rid
 
     assert any(v > 1 for v in runs.values()), "interleaving did not resume after growing interleave depth"
+
+    await RisingEdge(dut.clk)
+    await RisingEdge(dut.clk)
+
+
+def wrap_beat_addrs(start, num_bytes, length):
+    # reference implementation of AXI WRAP burst beat addresses, independent
+    # of the models under test: beats increment by the transfer size and wrap
+    # to the aligned boundary below when the top of the region is reached
+    total = num_bytes*length
+    lower = (start // total) * total
+    upper = lower + total
+    addrs = []
+    cur = start
+    for n in range(length):
+        addrs.append(cur)
+        cur += num_bytes
+        if cur == upper:
+            cur = lower
+    return addrs
+
+
+@cocotb.test()
+@cocotb.parametrize(
+    ("size", [None]+list(range(max_burst_size))),
+)
+async def run_test_wrap(dut, size=None):
+
+    tb = TB(dut)
+
+    if size is None:
+        size = max_burst_size
+
+    num_bytes = 2**size
+
+    await tb.cycle_reset()
+
+    base = 0x8000
+
+    for beats in (2, 4, 8, 16):
+        total = num_bytes*beats
+
+        # canaries around the working region to catch stray beat placement
+        pre_fill = bytes([0xc0 + i % 16 for i in range(32)])
+        tb.axi_ram.write(base-32, pre_fill)
+        tb.axi_ram.write(base+total, pre_fill)
+
+        for pre in range(1, beats):
+            # critical word first style: `pre` beats at the top of the wrap
+            # region, the remainder wraps to the bottom
+            start = base + total - pre*num_bytes
+
+            test_data = bytearray([(i*11 + 3) % 256 for i in range(total)])
+
+            await tb.axi_master.write(start, test_data, burst=AxiBurstType.WRAP, size=size)
+
+            addrs = wrap_beat_addrs(start, num_bytes, beats)
+
+            # every beat must land at its spec address with the right bytes
+            for n, addr in enumerate(addrs):
+                expected = bytes(test_data[n*num_bytes:(n+1)*num_bytes])
+                actual = bytes(tb.axi_ram.read(addr, num_bytes))
+                assert actual == expected, f"beat {n} misplaced: addr 0x{addr:x}, got {actual.hex()} want {expected.hex()}"
+
+            # canaries untouched
+            assert bytes(tb.axi_ram.read(base-32, 32)) == pre_fill
+            assert bytes(tb.axi_ram.read(base+total, 32)) == pre_fill
+
+            # read back through the master from the wrapped start; beat order
+            # must round trip
+            resp = await tb.axi_master.read(start, total, burst=AxiBurstType.WRAP, size=size)
+            assert bytes(resp.data) == bytes(test_data), "wrapped readback mismatch"
+
+            # read back from a different offset within the region; expectation
+            # derived from direct memory reads in wrap order
+            start2 = base + ((pre + 1) % beats)*num_bytes
+            addrs2 = wrap_beat_addrs(start2, num_bytes, beats)
+            expected2 = b''.join(bytes(tb.axi_ram.read(a, num_bytes)) for a in addrs2)
+            resp = await tb.axi_master.read(start2, total, burst=AxiBurstType.WRAP, size=size)
+            assert bytes(resp.data) == expected2, "offset wrapped readback mismatch"
 
     await RisingEdge(dut.clk)
     await RisingEdge(dut.clk)
